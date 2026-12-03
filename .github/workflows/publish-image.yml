@@ -12,6 +12,8 @@ permissions:
 jobs:
   release-gate:
     runs-on: ubuntu-latest
+    outputs:
+      release_sha: ${{ steps.release.outputs.sha }}
     env:
       VERSION: ${{ inputs.version }}
       DISTRIBUTION_APPROVED: ${{ vars.DISTRIBUTION_APPROVED }}
@@ -19,7 +21,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify release authorization, tag, and source version
+        id: release
         shell: bash
         run: |
           set -euo pipefail
@@ -28,7 +32,10 @@ jobs:
             exit 1
           fi
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$GITHUB_REF" == "refs/tags/v$VERSION" ]]
+          [[ "$GITHUB_REF" == "refs/tags/v$VERSION" || "$GITHUB_REF" == "refs/heads/main" ]]
+          release_sha=$(git rev-parse "refs/tags/v${VERSION}^{commit}")
+          git diff --exit-code "$release_sha" "$GITHUB_SHA" -- . ':(exclude).github/workflows/publish-image.yml'
+          printf 'sha=%s\n' "$release_sha" >> "$GITHUB_OUTPUT"
           python3 - <<'PY'
           import os
           import xml.etree.ElementTree as et
@@ -45,7 +52,7 @@ jobs:
       contents: read
 
   publish:
-    needs: verify
+    needs: [release-gate, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -57,6 +64,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+          ref: ${{ needs.release-gate.outputs.release_sha }}
       - name: Set image name
         id: image
         shell: bash
@@ -72,7 +80,7 @@ jobs:
           tags: ${{ steps.image.outputs.ref }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.release-gate.outputs.release_sha }}
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.licenses=MIT
             io.github.kebojuara.library-desk.license.scope=application
@@ -111,15 +119,16 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.ref }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          RELEASE_SHA: ${{ needs.release-gate.outputs.release_sha }}
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
           archive="$RUNNER_TEMP/library-desk-image.tar"
           docker image save --output "$archive" "$IMAGE"
           python3 scripts/audit-image.py "$archive" "$RUNNER_TEMP/layer-audit" \
-            --version "$VERSION" --source "$SOURCE" --revision "$GITHUB_SHA" --require-license
+            --version "$VERSION" --source "$SOURCE" --revision "$RELEASE_SHA" --require-license
           gitleaks dir --redact=100 --no-banner "$RUNNER_TEMP/layer-audit"
           trivy image --input "$archive" --scanners vuln --offline-scan --ignorefile /dev/null \
             --format json --output "$RUNNER_TEMP/image-vulnerabilities.json"
