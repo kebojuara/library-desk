@@ -144,6 +144,9 @@ def check_image(archive, args):
             "The image and JAR notices differ")
     if args.require_license:
         require(LICENSE_FILE in files, "Approved application license missing from image")
+        require(labels.get("org.opencontainers.image.licenses") == "MIT", "Incorrect OCI license label")
+        require(labels.get("io.github.kebojuara.library-desk.license.scope") == "application",
+                "OCI license scope must identify the application")
         license_file = metadata_paths[0] / "LICENSE"
         require(license_file.is_file() and license_file.read_bytes() == (args.output / "LICENSE").read_bytes(),
                 "Approved application license missing or different in the JAR")

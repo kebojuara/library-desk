@@ -9,7 +9,7 @@ RUN npm run build
 
 FROM docker.io/library/maven:3.9.12-eclipse-temurin-25@sha256:4f82a03a7d6679281952d628131299b1be88d7030a49c6a2b7d2ba2642e44e3e AS package
 WORKDIR /build
-COPY pom.xml THIRD_PARTY_NOTICES* LICENSE* ./
+COPY pom.xml THIRD_PARTY_NOTICES LICENSE ./
 COPY src/main/ ./src/main/
 COPY --from=frontend /build/frontend/dist/ ./frontend/dist/
 RUN mvn -B -ntp -Dmaven.test.skip=true package \
@@ -18,7 +18,9 @@ RUN mvn -B -ntp -Dmaven.test.skip=true package \
 
 FROM docker.io/library/eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
 LABEL org.opencontainers.image.title="Library Desk" \
-      org.opencontainers.image.version="1.0.0"
+      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.licenses="MIT" \
+      io.github.kebojuara.library-desk.license.scope="application"
 RUN set -eu; \
     sed -i 's|URIs: http://|URIs: https://|' /etc/apt/sources.list.d/ubuntu.sources; \
     apt-get update; \
@@ -30,7 +32,7 @@ RUN set -eu; \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/library-desk
 COPY --from=package /build/library-desk.jar ./library-desk.jar
-COPY THIRD_PARTY_NOTICES* LICENSE* ./
+COPY THIRD_PARTY_NOTICES LICENSE ./
 ENV LMS_BIND=0.0.0.0
 EXPOSE 8086
 USER 10001:10001

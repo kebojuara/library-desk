@@ -33,7 +33,9 @@ jobs:
           import os
           import xml.etree.ElementTree as et
           pom = et.parse("pom.xml")
-          assert pom.findtext("{http://maven.apache.org/POM/4.0.0}version") == os.environ["VERSION"]
+          ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+          assert pom.findtext("m:version", namespaces=ns) == os.environ["VERSION"]
+          assert pom.findtext("m:licenses/m:license/m:name", namespaces=ns) == "MIT License"
           PY
 
   verify:
@@ -73,6 +75,8 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.licenses=MIT
+            io.github.kebojuara.library-desk.license.scope=application
+            org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ inputs.version }}
       - name: Install checksum-verified scanners
         shell: bash
         run: |
@@ -135,6 +139,31 @@ jobs:
             test -s /opt/library-desk/THIRD_PARTY_NOTICES
             test -s /opt/library-desk/LICENSE
           '
+      - name: Check published sources against the image
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir=$(mktemp -d "$RUNNER_TEMP/release-sources.XXXXXX")
+          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > "$source_dir/release.json"
+          jq -e --arg java "library-desk-$VERSION-java-corresponding-source.tar.gz" \
+            --arg runtime "library-desk-$VERSION-image-corresponding-source.tar.gz" '
+            [.assets[].name] as $names |
+            (.isDraft == false) and
+            ([$java, $runtime, "UBUNTU-SOURCE-PACKAGES.tsv", "SHA256SUMS"] - $names == [])
+          ' "$source_dir/release.json"
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --dir "$source_dir" \
+            --pattern UBUNTU-SOURCE-PACKAGES.tsv --pattern SHA256SUMS
+          (
+            cd "$source_dir"
+            awk '$2 == "UBUNTU-SOURCE-PACKAGES.tsv" { print; count++ } END { exit(count != 1) }' SHA256SUMS | sha256sum --check
+          )
+          docker run --rm --network none --entrypoint dpkg-query "$IMAGE" \
+            -W '-f=${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' |
+            LC_ALL=C sort > "$source_dir/image-packages.tsv"
+          diff -u "$source_dir/UBUNTU-SOURCE-PACKAGES.tsv" "$source_dir/image-packages.tsv"
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io

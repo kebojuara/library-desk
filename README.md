@@ -67,6 +67,8 @@ The source is in `src/` and `frontend/`. See [development and tests](docs/instal
 | Build and delivery | Maven 3.9+, Node 22 LTS, npm, Docker Compose v2, and GitHub Actions |
 | Tests | JUnit with Spring Boot, H2 and isolated MySQL, Vitest with Testing Library, and Playwright with axe |
 
-## Attribution and licenses
+## License
 
-Library Desk derives from [LMS by Himanshu Upadhyay](https://github.com/hiupadhyay/lms). Dependency and asset terms are recorded in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+The Library Desk application is distributed under the [MIT License](LICENSE). It derives from [LMS by Himanshu Upadhyay](https://github.com/hiupadhyay/lms).
+
+Dependencies, fonts, and the container runtime retain their own licenses. The MIT label on the container identifies the application license. See [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for the component terms and use the corresponding source assets for the release and image you install.
