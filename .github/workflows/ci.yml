@@ -1,0 +1,117 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.23.5'
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run lint && npm run typecheck && npm test && npm run build
+        working-directory: frontend
+      - name: Package and run backend tests
+        run: mvn -B -ntp clean package
+      - name: Inspect executable archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          listing=$(jar tf target/library-1.0.0.jar)
+          grep -qx 'BOOT-INF/classes/static/index.html' <<< "$listing"
+          grep -q '^BOOT-INF/classes/static/assets/inter-variable-.*\.woff2$' <<< "$listing"
+          grep -qx 'META-INF/THIRD_PARTY_NOTICES' <<< "$listing"
+          if grep -Eq '(^|/)(\.env([^/]*|$)|application-test\.properties|test-classes|node_modules)(/|$)' <<< "$listing"; then
+            echo 'Unexpected local or test file in JAR.'
+            exit 1
+          fi
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.23.5'
+      - name: Scan checkout for secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          scanner=$(mktemp -d)
+          trap 'rm -r "$scanner"' EXIT
+          bundle="$scanner/gitleaks_8.30.0_linux_x64.tar.gz"
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o "$bundle"
+          printf '%s  %s\n' 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e "$bundle" | sha256sum --check
+          tar -xzf "$bundle" -C "$scanner" gitleaks
+          "$scanner/gitleaks" git --log-opts=-1 --redact=100 --no-banner
+          "$scanner/gitleaks" dir --redact=100 --no-banner .
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Test MySQL and the browser on a disposable instance
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          env_file=$(mktemp)
+          app_pid=
+          db() { docker compose -f compose.yaml --env-file "$env_file" -p library-desk-ci-local "$@"; }
+          cleanup() {
+            if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; fi
+            db down
+            rm -f "$env_file"
+          }
+          trap cleanup EXIT
+          MYSQL_ROOT_PASSWORD=$(openssl rand -hex 24)
+          MYSQL_PASSWORD=$(openssl rand -hex 24)
+          LMS_ADMIN_PASSWORD=$(openssl rand -hex 24)
+          for credential in "$MYSQL_ROOT_PASSWORD" "$MYSQL_PASSWORD" "$LMS_ADMIN_PASSWORD"; do
+            printf '::add-mask::%s\n' "$credential"
+          done
+          printf 'MYSQL_ROOT_PASSWORD=%s\nMYSQL_PASSWORD=%s\nLMS_MYSQL_PORT=13346\n' \
+            "$MYSQL_ROOT_PASSWORD" "$MYSQL_PASSWORD" > "$env_file"
+          db up -d --wait --wait-timeout 120
+          db exec -T db sh -ec 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+          CREATE DATABASE lms_verified;
+          GRANT ALL PRIVILEGES ON lms_verified.* TO 'lms_dev'@'%';
+          SQL
+          export LMS_IT_DB_URL='jdbc:mysql://127.0.0.1:13346/lms_verified?sslMode=DISABLED&allowPublicKeyRetrieval=true'
+          export LMS_IT_DB_USER=lms_dev LMS_IT_DB_PASSWORD="$MYSQL_PASSWORD"
+          mvn -B -ntp clean package
+          grep -q 'tests="4".*skipped="0"\|skipped="0".*tests="4"' target/surefire-reports/TEST-com.lms.demo.MysqlInventoryIntegrationTest.xml
+          export DB_URL='jdbc:mysql://127.0.0.1:13346/lms?sslMode=DISABLED&allowPublicKeyRetrieval=true'
+          export DB_USER=lms_dev DB_PASSWORD="$MYSQL_PASSWORD"
+          export LMS_PORT=18086 LMS_SECURE_COOKIE=false LMS_ADMIN_EMAIL=operator@example.test LMS_ADMIN_PASSWORD
+          java -jar target/library-1.0.0.jar > "$RUNNER_TEMP/library-desk.log" 2>&1 &
+          app_pid=$!
+          curl -fsS --retry 35 --retry-delay 2 --retry-connrefused http://127.0.0.1:18086/health
+          export LMS_E2E_URL=http://127.0.0.1:18086
+          export LMS_E2E_ADMIN_EMAIL="$LMS_ADMIN_EMAIL" LMS_E2E_ADMIN_PASSWORD="$LMS_ADMIN_PASSWORD"
+          node frontend/test/seed-catalog.mjs
+          npm --prefix frontend run test:e2e

@@ -1,0 +1,40 @@
+name: library-desk
+services:
+  app:
+    image: ${LIBRARY_DESK_IMAGE:-library-desk:local}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LMS_PORT:-8086}:8086"
+    environment:
+      DB_URL: 'jdbc:mysql://db:3306/lms?sslMode=DISABLED&allowPublicKeyRetrieval=true'
+      DB_USER: lms_dev
+      DB_PASSWORD: "${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}"
+      LMS_SECURE_COOKIE: "${LMS_SECURE_COOKIE:-false}"
+      LMS_ADMIN_EMAIL: "${LMS_ADMIN_EMAIL:-}"
+      LMS_ADMIN_PASSWORD: "${LMS_ADMIN_PASSWORD:-}"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+  db:
+    image: container-registry.oracle.com/mysql/community-server:8.4.13@sha256:68d16b54ba323db45375337dc8289b4e8508f5bef51a634c92b7b76bb393df52
+    command: ["--lower-case-table-names=0", "--mysqlx=OFF"]
+    environment:
+      MYSQL_DATABASE: lms
+      MYSQL_USER: lms_dev
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}"
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --protocol=TCP -h 127.0.0.1 -u \"$$MYSQL_USER\" \"$$MYSQL_DATABASE\" -Nse 'SELECT 1'"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+    volumes:
+      - mysql_data:/var/lib/mysql
+volumes:
+  mysql_data:

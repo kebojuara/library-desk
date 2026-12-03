@@ -1,0 +1,150 @@
+name: Publish container image
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version of the selected release tag, such as 1.0.0
+        required: true
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  release-gate:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      DISTRIBUTION_APPROVED: ${{ vars.DISTRIBUTION_APPROVED }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Verify release authorization, tag, and source version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DISTRIBUTION_APPROVED" != true ]] || ! grep -Fxq 'MIT License' LICENSE; then
+            echo 'Publication requires confirmed distribution rights and a reviewed project license.'
+            exit 1
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF" == "refs/tags/v$VERSION" ]]
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as et
+          pom = et.parse("pom.xml")
+          assert pom.findtext("{http://maven.apache.org/POM/4.0.0}version") == os.environ["VERSION"]
+          PY
+
+  verify:
+    needs: release-gate
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Set image name
+        id: image
+        shell: bash
+        run: printf 'ref=ghcr.io/%s:%s\n' "${GITHUB_REPOSITORY,,}" "$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build and verify the local image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.image.outputs.ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.version }}
+            org.opencontainers.image.licenses=MIT
+      - name: Install checksum-verified scanners
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/release-scanners.XXXXXX")
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o "$tools/gitleaks.tar.gz"
+          curl -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o "$tools/trivy.tar.gz"
+          (
+            cd "$tools"
+            sha256sum --check <<'SUMS'
+          79a3ab579b53f71efd634f3aaf7a04a0fa0cf206b7ed434638d1547a2470a66e  gitleaks.tar.gz
+          c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz
+          SUMS
+            tar -xzf gitleaks.tar.gz gitleaks
+            tar -xzf trivy.tar.gz trivy
+          )
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Audit Docker configuration and checkout secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx build --check .
+          MYSQL_ROOT_PASSWORD=$(openssl rand -hex 24) MYSQL_PASSWORD=$(openssl rand -hex 24) \
+            docker compose --env-file /dev/null -f compose.app.yaml -f compose.build.yaml config --quiet
+          gitleaks dir --redact=100 --no-banner .
+          trivy config --ignorefile /dev/null --format json --output "$RUNNER_TEMP/container-config.json" .
+          jq -r '.Results[]? | .Misconfigurations[]? | [.Severity,.ID,.Status] | @tsv' "$RUNNER_TEMP/container-config.json"
+          jq -e '[.Results[]? | .Misconfigurations[]? | select(.Status == "FAIL" and (.Severity == "HIGH" or .Severity == "CRITICAL"))] | length == 0' \
+            "$RUNNER_TEMP/container-config.json"
+      - name: Audit the saved image, recursive layers, and vulnerabilities
+        id: audited
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          archive="$RUNNER_TEMP/library-desk-image.tar"
+          docker image save --output "$archive" "$IMAGE"
+          python3 scripts/audit-image.py "$archive" "$RUNNER_TEMP/layer-audit" \
+            --version "$VERSION" --source "$SOURCE" --revision "$GITHUB_SHA" --require-license
+          gitleaks dir --redact=100 --no-banner "$RUNNER_TEMP/layer-audit"
+          trivy image --input "$archive" --scanners vuln --offline-scan --ignorefile /dev/null \
+            --format json --output "$RUNNER_TEMP/image-vulnerabilities.json"
+          jq -r '.Results[]? | .Vulnerabilities[]? | [.Severity,.VulnerabilityID,.PkgName,.InstalledVersion,.FixedVersion] | @tsv' \
+            "$RUNNER_TEMP/image-vulnerabilities.json"
+          jq -e '[.Results[]? | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length == 0' \
+            "$RUNNER_TEMP/image-vulnerabilities.json"
+          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+      - name: Check packaged files before registry login
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh "$IMAGE" -ec '
+            test "$(id -u)" = 10001
+            test -r /opt/library-desk/library-desk.jar
+            test -s /opt/library-desk/THIRD_PARTY_NOTICES
+            test -s /opt/library-desk/LICENSE
+          '
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the verified local image
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          AUDITED_ID: ${{ steps.audited.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$AUDITED_ID"
+          docker push "$IMAGE"

@@ -1,0 +1,21 @@
+name: lms-reengineering
+services:
+  db:
+    image: container-registry.oracle.com/mysql/community-server:8.4.13
+    command: ["--lower-case-table-names=0", "--mysqlx=OFF"]
+    environment:
+      MYSQL_DATABASE: lms
+      MYSQL_USER: lms_dev
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:${LMS_MYSQL_PORT:-33346}:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --protocol=TCP -h 127.0.0.1 -u \"$$MYSQL_USER\" \"$$MYSQL_DATABASE\" -Nse 'SELECT 1'"]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+    volumes:
+      - lms_mysql:/var/lib/mysql
+volumes:
+  lms_mysql:

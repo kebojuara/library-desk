@@ -1,0 +1,7 @@
+services:
+  app:
+    image: library-desk:local
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: Dockerfile
