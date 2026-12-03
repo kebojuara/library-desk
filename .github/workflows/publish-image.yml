@@ -87,7 +87,7 @@ jobs:
           (
             cd "$tools"
             sha256sum --check <<'SUMS'
-          79a3ab579b53f71efd634f3aaf7a04a0fa0cf206b7ed434638d1547a2470a66e  gitleaks.tar.gz
+          79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  gitleaks.tar.gz
           c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz
           SUMS
             tar -xzf gitleaks.tar.gz gitleaks
